@@ -22,6 +22,9 @@ function IndCard({ ind }: { ind: BubbleIndicator }) {
         <span className={`ind-sev ${ind.severity}`} />
         <span className="ind-label">{ind.label}</span>
         <span className="ind-reading">{ind.reading}</span>
+        <span className={`ind-basis ${ind.basis ?? 'manual'}`} title={ind.basis === 'market' ? 'Scored from live market data' : ind.escalated ? 'Analyst baseline, escalated by news heat' : 'Analyst baseline'}>
+          {ind.basis === 'market' ? 'LIVE' : ind.escalated ? 'NEWS ▲' : 'BASELINE'}
+        </span>
         <span className={`ind-sev-badge ${ind.severity}`}>{ind.severity.toUpperCase()}</span>
       </div>
       {open && (
@@ -57,14 +60,31 @@ function IndCard({ ind }: { ind: BubbleIndicator }) {
 export default function BubbleWatch() {
   const [data, setData] = useState<BubbleData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [updatedAt, setUpdatedAt] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
 
   useEffect(() => {
-    fetch('/api/bubble')
-      .then(r => r.json())
-      .then(j => {
-        setData(j.data ?? null);
-        setLoading(false);
-      });
+    let alive = true;
+    const load = () =>
+      fetch('/api/bubble')
+        .then(r => r.json())
+        .then(j => {
+          if (!alive) return;
+          setData(j.data ?? null);
+          setUpdatedAt(j.updatedAt ?? null);
+          setStale(false);
+          setLoading(false);
+        })
+        .catch(() => {
+          if (!alive) return;
+          setStale(true); // keep last good data on screen
+          setLoading(false);
+        });
+    load();
+    const id = setInterval(() => { if (!document.hidden) load(); }, 60_000);
+    const onVis = () => { if (!document.hidden) load(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => { alive = false; clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
   }, []);
 
   const indMap = new Map<string, BubbleIndicator>(
@@ -76,7 +96,14 @@ export default function BubbleWatch() {
       <div className="section-header bubble-header">
         <div>
           <h2>AI BUBBLE WATCH</h2>
-          <span className="section-sub">9 structural indicators · dot-com veteran framework</span>
+          <span className="section-sub">
+            {data ? `${data.liveCount ?? 0} of ${data.indicators.length} indicators scored live` : '9 structural indicators'} · dot-com veteran framework
+            {updatedAt && (
+              <span className={`live-pill ${stale || !data?.marketLive ? 'off' : ''}`}>
+                <span className="live-dot" />{stale ? 'STALE' : data?.marketLive ? 'LIVE' : 'BASELINE ONLY'} · {timeAgo(updatedAt)}
+              </span>
+            )}
+          </span>
         </div>
         {data && (
           <div className="composite-gauge" data-severity={data.composite.severity}>

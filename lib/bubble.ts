@@ -1,4 +1,4 @@
-import type { BubbleIndicator, BubbleData, NewsData } from './types';
+import type { BubbleIndicator, BubbleData, BubbleMarketSnapshot, NewsData } from './types';
 
 export const BUBBLE_INDICATORS: BubbleIndicator[] = [
   {
@@ -103,8 +103,78 @@ export const BUBBLE_INDICATORS: BubbleIndicator[] = [
 ];
 
 const SEVERITY_SCORE: Record<string, number> = { red: 4, orange: 3, yellow: 2, green: 1 };
+const LEVELS: BubbleIndicator['severity'][] = ['green', 'yellow', 'orange', 'red'];
+const NEWS_HEAT_THRESHOLD = 6; // matching stories in 48h that bumps a manual indicator one level
+const HEAT_WINDOW_MS = 48 * 3600 * 1000;
 
-export function getBubbleData(allNews: NewsData): BubbleData {
+type Sev = BubbleIndicator['severity'];
+type Scored = { severity: Sev; reading?: string };
+
+/** Map a value to a severity using ascending cutoffs [yellowAt, orangeAt, redAt]. */
+function band(v: number, [y, o, r]: [number, number, number]): Sev {
+  return v >= r ? 'red' : v >= o ? 'orange' : v >= y ? 'yellow' : 'green';
+}
+
+function pick(m: BubbleMarketSnapshot, syms: string[], key: 'forwardPE' | 'vs200d' | 'vs50d' | 'offHigh') {
+  return syms.map((s) => m[s]?.[key]).filter((v): v is number => typeof v === 'number' && isFinite(v));
+}
+const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+const median = (xs: number[]) => {
+  const a = [...xs].sort((x, y) => x - y);
+  const mid = a.length >> 1;
+  return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
+};
+const signed = (n: number) => `${n >= 0 ? '+' : ''}${n.toFixed(1)}%`;
+
+/** Indicators that can be scored from live quotes. Returns null when the data isn't there. */
+const MARKET_SCORERS: Record<string, (m: BubbleMarketSnapshot) => Scored | null> = {
+  valuation_spread: (m) => {
+    const pes = pick(m, ['NVDA', 'AMD', 'AVGO', 'TSM', 'ASML', 'MU', 'QCOM'], 'forwardPE');
+    if (pes.length < 3) return null;
+    const pe = median(pes);
+    return {
+      severity: band(pe, [22, 32, 42]),
+      reading: `${pe.toFixed(0)}x median forward P/E across ${pes.length} large semis vs ~20x 20-year avg`,
+    };
+  },
+  momentum_feedback_loop: (m) => {
+    const v = pick(m, ['SOXX', 'SMH'], 'vs200d');
+    if (!v.length) return null;
+    const a = avg(v);
+    const soxl = m.SOXL?.dayChange;
+    return {
+      severity: band(a, [3, 12, 22]),
+      reading: `SOXX/SMH ${signed(a)} vs 200-day avg${soxl != null ? ` · SOXL ${signed(soxl)} today` : ''}`,
+    };
+  },
+  picks_shovels_breadth: (m) => {
+    const v = pick(m, ['TXN', 'AMAT', 'LRCX', 'KLAC'], 'vs200d');
+    if (v.length < 2) return null;
+    const a = avg(v);
+    return {
+      severity: band(a, [5, 15, 30]),
+      reading: `TXN/AMAT/LRCX/KLAC avg ${signed(a)} vs 200-day avg (adjacent-name rally breadth)`,
+    };
+  },
+  hbm_memory_pricing: (m) => {
+    const mu = m.MU;
+    if (mu?.vs50d == null) return null;
+    // Memory is the canary: weakness vs its own trend is the warning, not strength.
+    const sev: Sev = mu.vs50d <= -15 ? 'red' : mu.vs50d <= -7 ? 'orange' : mu.vs50d < 0 ? 'yellow' : 'green';
+    return { severity: sev, reading: `MU ${signed(mu.vs50d)} vs 50-day avg · ${signed(mu.offHigh ?? 0)} from 52w high (canary)` };
+  },
+};
+
+export interface BubbleOptions {
+  market?: BubbleMarketSnapshot;
+  now?: number;
+}
+
+export function getBubbleData(allNews: NewsData, opts: BubbleOptions = {}): BubbleData {
+  const market = opts.market ?? {};
+  const now = opts.now ?? Date.now();
+  const marketLive = Object.keys(market).length > 0;
+
   const flat = Object.values(allNews).flat();
   const seen = new Set<string>();
   const unique = flat.filter((item) => {
@@ -113,24 +183,44 @@ export function getBubbleData(allNews: NewsData): BubbleData {
     return true;
   });
 
+  const heat: Record<string, number> = {};
   const taggedNews = unique.slice(0, 200).map((item) => {
     const haystack = `${item.title} ${item.snippet}`.toLowerCase();
     const matchedIndicators = BUBBLE_INDICATORS
       .filter((ind) => ind.keywords.some((kw) => haystack.includes(kw)))
       .map((ind) => ind.id);
+    const t = new Date(item.publishedAt || 0).getTime();
+    if (now - t <= HEAT_WINDOW_MS) for (const id of matchedIndicators) heat[id] = (heat[id] ?? 0) + 1;
     return matchedIndicators.length ? { ...item, matchedIndicators } : null;
   }).filter((x): x is NonNullable<typeof x> => x !== null);
 
   taggedNews.sort((a, b) => new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime());
 
-  const scores = BUBBLE_INDICATORS.map((i) => SEVERITY_SCORE[i.severity] ?? 1);
+  let liveCount = 0;
+  const indicators: BubbleIndicator[] = BUBBLE_INDICATORS.map((ind) => {
+    const newsHeat = heat[ind.id] ?? 0;
+    const scored = marketLive ? MARKET_SCORERS[ind.id]?.(market) ?? null : null;
+    if (scored) {
+      liveCount++;
+      return { ...ind, severity: scored.severity, reading: scored.reading ?? ind.reading, basis: 'market', newsHeat };
+    }
+    // Manual baseline; a burst of relevant headlines escalates it one level.
+    const escalated = newsHeat >= NEWS_HEAT_THRESHOLD && ind.severity !== 'red';
+    const severity = escalated ? LEVELS[LEVELS.indexOf(ind.severity) + 1] : ind.severity;
+    return { ...ind, severity, basis: 'manual', newsHeat, escalated };
+  });
+
+  const scores = indicators.map((i) => SEVERITY_SCORE[i.severity] ?? 1);
   const avgScore = scores.reduce((s, v) => s + v, 0) / scores.length;
   const compositeLabel = avgScore >= 3.5 ? 'DANGER' : avgScore >= 2.5 ? 'WARNING' : avgScore >= 1.5 ? 'ELEVATED' : 'CONTAINED';
   const compositeSeverity = avgScore >= 3.5 ? 'red' : avgScore >= 2.5 ? 'orange' : avgScore >= 1.5 ? 'yellow' : 'green';
 
   return {
     composite: { score: avgScore.toFixed(2), label: compositeLabel, severity: compositeSeverity },
-    indicators: BUBBLE_INDICATORS,
+    liveCount,
+    marketLive,
+    asOf: new Date(now).toISOString(),
+    indicators,
     news: taggedNews.slice(0, 40),
     analystNote: 'Analysis framework by a veteran who managed through the 2000-02 dot-com collapse. The Cisco Paradox: the technology was real and transformative; Cisco still fell 88% from peak. Being right about AI does not protect you from valuation destruction. The key question is not "will AI be big?" but "how much growth is already priced in?"',
   };

@@ -1188,3 +1188,12 @@ a:hover { color: var(--accent-soft); }
   .more-toggle { width: 100%; justify-content: space-between; padding: 0 12px; }
   .more-menu { left: 0; right: auto; width: min(320px, calc(100vw - 20px)); }
 }
+
+/* Bubble Watch — live scoring */
+.live-pill { display: inline-flex; align-items: center; gap: 5px; margin-left: 10px; font-size: 10px; letter-spacing: 0.08em; color: var(--green); }
+.live-pill.off { color: var(--muted, #888); }
+.live-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: live-pulse 1.6s ease-in-out infinite; }
+.live-pill.off .live-dot { animation: none; opacity: 0.5; }
+@keyframes live-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+.ind-basis { font-size: 9px; letter-spacing: 0.08em; padding: 2px 5px; border: 1px solid currentColor; border-radius: 3px; white-space: nowrap; color: var(--muted, #888); }
+.ind-basis.market { color: var(--green); }
