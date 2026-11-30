@@ -140,17 +140,54 @@ async function evalNews() {
 }
 
 /**
- * Bubble — getBubbleData() must return a numeric composite score 0-100.
+ * Bubble scoring (offline) — synthetic market + news must drive severities and the composite.
+ */
+async function evalBubbleScoring() {
+  const { getBubbleData } = await import('../lib/bubble.js');
+  const hot = { price: 1, forwardPE: 55, vs200d: 40, vs50d: -20, offHigh: -25, dayChange: -3 };
+  const cold = { price: 1, forwardPE: 15, vs200d: -5, vs50d: 5, offHigh: -2, dayChange: 0.5 };
+  const mk = (t: typeof hot) => Object.fromEntries(
+    ['SOXX', 'SMH', 'SOXL', 'NVDA', 'AMD', 'AVGO', 'TSM', 'ASML', 'MU', 'QCOM', 'TXN', 'AMAT', 'LRCX', 'KLAC'].map((s) => [s, t]));
+  const EMPTY = { top: [], agentic: [], startups: [], semiconductors: [], ipo: [] };
+  const sev = (d: ReturnType<typeof getBubbleData>, id: string) => d.indicators.find((i) => i.id === id)?.severity;
+
+  const h = getBubbleData(EMPTY, { market: mk(hot) });
+  const c = getBubbleData(EMPTY, { market: mk(cold) });
+  assert.equal(sev(h, 'valuation_spread'), 'red', 'hot valuation -> red');
+  assert.equal(sev(c, 'valuation_spread'), 'green', 'cold valuation -> green');
+  assert.equal(sev(h, 'hbm_memory_pricing'), 'red', 'MU -20% vs 50d -> red canary');
+  assert.equal(sev(c, 'hbm_memory_pricing'), 'green', 'MU above 50d -> green');
+  assert.ok(h.liveCount! >= 4 && h.marketLive, 'market indicators scored live');
+  assert.ok(Number(h.composite.score) > Number(c.composite.score), 'hot composite > cold composite');
+
+  const none = getBubbleData(EMPTY);
+  assert.equal(none.liveCount, 0, 'no market data -> baseline only');
+  assert.equal(none.marketLive, false);
+
+  const now = Date.now();
+  const story = (i: number) => ({ title: `Enterprise AI ROI disappointing ${i}`, snippet: '', link: `l${i}`, source: 's', publishedAt: new Date(now - 3600e3).toISOString() });
+  const heated = getBubbleData({ ...EMPTY, top: Array.from({ length: 8 }, (_, i) => story(i)) }, { now });
+  const roi = heated.indicators.find((i) => i.id === 'enterprise_roi')!;
+  assert.equal(roi.severity, 'orange', 'yellow baseline + news heat -> orange');
+  assert.ok(roi.escalated, 'escalated flag set');
+  const calm = getBubbleData(EMPTY, { now }).indicators.find((i) => i.id === 'enterprise_roi')!;
+  assert.equal(calm.severity, 'yellow', 'no news -> baseline');
+}
+
+/**
+ * Bubble — live: getBubbleData() with real quotes must return a numeric composite.
  */
 async function evalBubble() {
   const { getBubbleData } = await import('../lib/bubble.js');
+  const { fetchBubbleMarket } = await import('../lib/bubble-market.js');
   const { getNews } = await import('../lib/feeds.js');
-  const newsData = await getNews();
-  const bubble = getBubbleData(newsData);
+  const [newsData, market] = await Promise.all([getNews(), fetchBubbleMarket()]);
+  const bubble = getBubbleData(newsData, { market });
   assert.ok(bubble?.composite && typeof bubble.composite === 'object', 'bubble.composite must be an object');
   const score = Number(bubble.composite.score);
-  assert.ok(!isNaN(score) && score >= 0 && score <= 100, `composite.score=${bubble.composite.score} must be numeric in [0,100]`);
+  assert.ok(!isNaN(score) && score >= 0 && score <= 4, `composite.score=${bubble.composite.score} must be numeric in [0,4]`);
   assert.ok(Array.isArray(bubble.indicators) && bubble.indicators.length > 0, 'bubble.indicators must be a non-empty array');
+  assert.ok(bubble.marketLive && (bubble.liveCount ?? 0) > 0, 'expected live market-scored indicators');
 }
 
 // ─── runner ──────────────────────────────────────────────────────────────────
@@ -158,6 +195,7 @@ async function evalBubble() {
 const OFFLINE_EVALS = [
   run('black-scholes:put-call parity', 'offline', evalBlackScholesParity),
   run('covered-call:payoff',           'offline', evalCoveredCall),
+  run('bubble:scoring',                'offline', evalBubbleScoring),
   run('calendar:shape',                'offline', evalCalendar),
 ];
 
